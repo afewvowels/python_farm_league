@@ -25,9 +25,19 @@ Clone it next to the game repos:
     D:\github\python_ctf_league
     D:\github\python_soccer_league
 
-Each game's package (`ctf/__init__.py`, `soccer/__init__.py`) finds `farm_league` by itself: first a
-copy beside the game's files (that's how the mini PCs get it: `farm.py deploy` puts one in every
-bundle), then the `FARM_LEAGUE_PATH` environment variable, then the sibling checkout. Copy that
+Then install it into each game's .venv on the desktop, "editable" (`-e`), so the venv points at this
+folder and a `git pull` here takes effect right away with no reinstall:
+
+    cd D:\github\python_soccer_league
+    .venv\Scripts\activate
+    pip install -e ..\python_farm_league
+
+After that `import farm_league` works anywhere in that venv, like numpy. `pip show farm-league` shows
+the version and where it points.
+
+Without the install it still works: each game's package (`ctf/__init__.py`, `soccer/__init__.py`)
+looks for a copy beside the game's files (that's how the mini PCs get it: `farm.py deploy` puts one in
+every bundle), then the `FARM_LEAGUE_PATH` environment variable, then the sibling checkout. Copy that
 `__init__.py` into a new game's package to get the same.
 
 After pulling a change here, `python farm.py league update` in a game repo sends it to every machine

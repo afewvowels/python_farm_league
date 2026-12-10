@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "farm-league"
+dynamic = ["version"]
+description = "Keith's mini PC farm leagues: farm.py, the league server, client and referee loop"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.optional-dependencies]
+onnx = ["numpy"]   # farm_league.onnxlite
+
+[project.urls]
+Homepage = "https://github.com/afewvowels/python_farm_league"
+
+[tool.setuptools]
+packages = ["farm_league"]
+
+[tool.setuptools.dynamic]
+version = {attr = "farm_league.__version__"}
