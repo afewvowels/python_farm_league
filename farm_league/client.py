@@ -1,5 +1,7 @@
 """Talks to the league server (standard library only). Used by trainers and referees."""
 
+import hashlib
+import http.client
 import json
 import os
 import socket
@@ -30,15 +32,20 @@ class LeagueClient:
         self.cache_dir = None  # set by config(): one cache folder per league
         self.timeout = timeout
 
-    def _request(self, path, data=None, ctype="application/json"):
+    def _request(self, path, data=None, ctype="application/json", headers=None, want_headers=False):
         req = urllib.request.Request(self.url + path, data=data)
         req.add_header("X-League-Token", self.token)
         req.add_header("X-Game-Version", str(self.game_version))
         if data is not None:
             req.add_header("Content-Type", ctype)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r.read()
+                body = r.read()
+                return (body, r.headers) if want_headers else body
+        except http.client.IncompleteRead as e:   # the connection dropped partway through
+            raise LeagueError("download from %s cut short (%d bytes arrived)" % (self.url, len(e.partial)))
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:200]
             raise LeagueError("server said %d: %s" % (e.code, detail))
@@ -84,7 +91,10 @@ class LeagueClient:
             self.config()
         path = os.path.join(self.cache_dir, sid + self.ext)
         if not os.path.exists(path):
-            data = self._request("/snapshot/" + urllib.parse.quote(sid))
+            data, headers = self._request("/snapshot/" + urllib.parse.quote(sid), want_headers=True)
+            want = headers.get("X-Sha256")
+            if want and hashlib.sha256(data).hexdigest() != want:
+                raise LeagueError("snapshot %s arrived damaged (checksum doesn't match): not kept" % sid)
             with open(path + ".tmp", "wb") as f:
                 f.write(data)
             os.replace(path + ".tmp", path)
@@ -95,7 +105,9 @@ class LeagueClient:
             data = f.read()
         q = urllib.parse.urlencode({"agent": agent, "run": run, "role": role,
                                     "update": update, "steps": steps})
-        return json.loads(self._request("/snapshot?" + q, data, "application/octet-stream"))["id"]
+        # the server checks the length and this checksum, and refuses a snapshot that arrived damaged
+        return json.loads(self._request("/snapshot?" + q, data, "application/octet-stream",
+                                        {"X-Sha256": hashlib.sha256(data).hexdigest()}))["id"]
 
     def result(self, match_id, win_a, win_b, draw, referee, by_size=None):
         """Report a match. Safe to repeat: the server counts each match once. Returns "accepted" or

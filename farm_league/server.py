@@ -84,6 +84,7 @@ class LeagueGame:
     progress_numbers = ("sps", "upd", "steps")   # numbers trainers may send for the page
     progress_words = ("device",)                 # short words trainers may send (shown as "runs on")
     trainer_note = ""                # explains the game's columns, under "Trainers"
+    pfsp = False                     # main trainers' "any snapshot" picks weighted toward ones that beat them
 
     def match(self, config):
         """One referee assignment: {"games": total games, "groups": {label: games} or None, "fields":
@@ -261,7 +262,17 @@ class League:
                     pool = self.latest_of(random.choice(exploiters), 2)
                 else:
                     pool = list(self.state["snapshots"])  # anyone, any age
+                    if self.game.pfsp and pool:
+                        return random.choices(pool, self.pfsp_weights(agent, pool))[0]
             return random.choice(pool) if pool else None
+
+    def pfsp_weights(self, agent, pool):
+        """Prioritized fictitious self-play: weight each snapshot by (chance it beats `agent`)^2, from the
+        Elo ratings (the agent's newest rated snapshot; 1000 if it has none yet), plus a little so
+        nobody is never picked. Snapshots the trainer already beats easily come up rarely."""
+        rated = [s for s in self.snaps_of(agent) if self.state["snapshots"][s]["games"] > 0]
+        r = self.rating(rated[-1]) if rated else START_RATING
+        return [(1.0 / (1.0 + 10 ** ((r - self.rating(s)) / 400.0))) ** 2 + 0.02 for s in pool]
 
     def pick_match(self, referee=None):
         """A pair for a referee: the least-tested recent snapshot vs someone with a similar rating (or
@@ -486,7 +497,7 @@ def make_handler(league):
         def log_message(self, fmt, *args):  # keep the console quiet
             pass
 
-        def send(self, code, body, ctype="application/json"):
+        def send(self, code, body, ctype="application/json", headers=None):
             if isinstance(body, (dict, list)) or body is None:
                 body = json.dumps(body).encode()
             elif isinstance(body, str):
@@ -496,6 +507,8 @@ def make_handler(league):
                 if code != 204:
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(body)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 if code != 204:
                     self.wfile.write(body)
@@ -539,7 +552,10 @@ def make_handler(league):
                 if not ID_RE.match(sid) or not os.path.exists(path):
                     return self.send(404, {"error": "no such snapshot"})
                 with open(path, "rb") as f:
-                    return self.send(200, f.read(), "application/octet-stream")
+                    data = f.read()
+                # the checksum lets the client tell a download that went wrong from the real thing
+                return self.send(200, data, "application/octet-stream",
+                                 {"X-Sha256": hashlib.sha256(data).hexdigest()})
             self.send(404, {"error": "unknown path"})
 
         def do_POST(self):
@@ -551,6 +567,12 @@ def make_handler(league):
             if n <= 0 or n > MAX_UPLOAD:
                 return self.send(413, {"error": "bad size"})
             data = self.rfile.read(n)
+            if len(data) != n:
+                # the sender hung up partway (a dropped Wi-Fi link): never keep half a snapshot
+                return self.send(400, {"error": "upload cut short: got %d of %d bytes" % (len(data), n)})
+            want = self.headers.get("X-Sha256")
+            if want and hashlib.sha256(data).hexdigest() != want.strip().lower():
+                return self.send(400, {"error": "upload damaged in transit (checksum doesn't match)"})
             if u.path == "/snapshot":
                 agent, role, run = q.get("agent", ""), q.get("role", "main"), q.get("run", "")
                 if not ID_RE.match(agent) or not RUN_RE.match(run) or role not in ROLES:

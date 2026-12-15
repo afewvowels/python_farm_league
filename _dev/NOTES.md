@@ -36,3 +36,10 @@ plumbing), Windows-side paths.
 
 **Next ideas:** a game template (cookiecutter-style) for Hex / Tilt Four; tb_export with
 game-supplied charts; a shared paired-match helper once a third game needs one.
+
+## Dec 15, 2026: PFSP (1.1.0, Claude)
+
+For soccer's game version 4. `LeagueGame.pfsp` (default False, so CTF is unchanged): a main trainer's
+"anyone, any age" opponent draw (40% of draws) is weighted by (the snapshot's chance of beating the
+trainer)^2 + 0.02, from Elo: the trainer's newest rated snapshot (1000 if none) against each
+snapshot's rating. `League.pfsp_weights(agent, pool)`. Test: test_pfsp_weights. 20 tests pass.

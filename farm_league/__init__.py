@@ -14,4 +14,4 @@ a copy beside its own files (farm.py deploy puts one there on every machine), FA
 or a sibling checkout (D:\\github\\python_farm_league next to D:\\github\\python_soccer_league).
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"   # 1.1: LeagueGame.pfsp

@@ -234,6 +234,27 @@ def test_founder():
         r.stop()
 
 
+def test_pfsp_weights():
+    """With pfsp on, a main trainer's "any snapshot" draws favour snapshots rated above it."""
+    import random as _r
+    d = tempfile.mkdtemp()
+    try:
+        game = toy.ToyLeague()
+        game.pfsp = True
+        lg = server.League(game, d, {"sides": 8})
+        ids = [lg.add_snapshot(name, "r", "main", 1, 100, b"x%d" % i) for i, name in enumerate(("weak", "me", "strong"))]
+        lg.state["snapshots"][ids[0]]["rating"] = 700.0
+        lg.state["snapshots"][ids[1]].update(rating=1000.0, games=10)
+        lg.state["snapshots"][ids[2]]["rating"] = 1300.0
+        w = lg.pfsp_weights("me", ids)
+        assert w[2] > w[1] > w[0], w
+        _r.seed(1)
+        picks = [lg.pick_opponent("me", "main") for _ in range(400)]
+        assert picks.count(ids[2]) > picks.count(ids[0]), (picks.count(ids[2]), picks.count(ids[0]))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_farm_status_table():
     """`farm.py league status` prints the game's columns from /status (farm.py knows nothing of the game)."""
     import contextlib
