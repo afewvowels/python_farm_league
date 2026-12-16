@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "farm-league"
 dynamic = ["version"]
-description = "Keith's mini PC farm leagues: farm.py, the league server, client and referee loop"
+description = "Keith's mini PC farm leagues: farm.py, the league and island servers, client and referee loop"
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = []

@@ -157,8 +157,70 @@ def test_print_table():
     assert lines[0] == "agent          Elo" and lines[2] == "desktop-long   987", lines
 
 
+ISLAND_INI = r"""
+[league]
+server = 192.168.86.10:8765
+topology = ring
+local_trainer = desktop
+
+[DEFAULT]
+user = keith
+os = linux
+
+[mini01]
+host = 192.168.86.101
+role = island
+threads = 3
+
+[mini02]
+host = 192.168.86.102
+role = referee
+
+[mini03]
+host = 192.168.86.103
+os = windows
+role = island
+device = cuda
+"""
+
+
+def make_islands(ini=ISLAND_INI):
+    here = os.path.join(tempfile.mkdtemp(), "python_toy_forest")
+    os.makedirs(here)
+    for name, text in {"farm.ini": ini, "evolve.py": "", "island_server.py": ""}.items():
+        with open(os.path.join(here, name), "w") as f:
+            f.write(text)
+    farm.P = farm.Project(os.path.join(here, "farm.py"), "Forest", kind="islands", new_league_keys=("topology",))
+    return here
+
+
+def test_islands_project():
+    make_islands()
+    assert farm.P.islands and farm.P.server_script == "island_server.py" and farm.P.worker_script == "evolve.py"
+    m1, m2, m3 = farm.load_hosts(None)
+    assert farm.worker_args(m1, "http://s", "tok", fresh=True) == \
+        "evolve.py --name mini01 --server http://s --token tok --fresh --threads 3"
+    assert farm.worker_args(m3, "http://s", "tok") == "evolve.py --name mini03 --server http://s --token tok --device cuda"
+    # the gradient: this PC first, then the island machines in farm.ini order (not the referee)
+    assert farm.island_order() == ["desktop", "mini01", "mini03"]
+    assert farm.new_league_settings() == ["--topology", "ring", "--islands", "desktop,mini01,mini03"]
+    assert farm.worker_pattern_linux() == "[e]volve.py --name|[l]eague_referee.py"
+    assert farm.worker_pattern_win() == r"evolve\.py --name|league_referee\.py"
+    assert farm.local_trainer_pattern("desktop") == r"evolve\.py --name desktop "
+    make_islands(ISLAND_INI.replace("local_trainer = desktop", "islands = mini03, mini01"))
+    assert farm.island_order() == ["mini03", "mini01"]
+    try:
+        farm.Project(".", "X", kind="arena")
+        assert False, "an unknown kind should be refused"
+    except ValueError:
+        pass
+    make_game()   # a league project keeps its old names
+    assert farm.worker_pattern_linux() == "[t]rain.py --name|[l]eague_referee.py"
+    assert "--islands" not in " ".join(farm.new_league_settings())
+
+
 TESTS = [test_project, test_hosts_and_workers, test_league_settings, test_bundle, test_remote_commands,
-         test_print_table]
+         test_print_table, test_islands_project]
 
 if __name__ == "__main__":
     for t in TESTS:

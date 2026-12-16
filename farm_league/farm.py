@@ -6,6 +6,15 @@ A game repo's farm.py is a few lines: describe the project, then hand over.
     from farm_league.farm import Project, main
     main(Project(__file__, "Soccer", new_league_keys=("sizes", "stall", "idle"), founder=True))
 
+An evolution run spread over islands (islands.py) is the same, with kind="islands": the machines
+with role = island each run evolve.py as one island, and island_server.py replaces league_server.py.
+
+    main(Project(__file__, "Forest", kind="islands", new_league_keys=("topology",)))
+
+For an island run the `league` commands below work the same (new, start, update, stop, status).
+The island order (the climate gradient) is farm.ini's order of island machines, with this PC's
+local_trainer first, unless [league] islands = a,b,c says otherwise.
+
 Machines are listed in farm.ini beside it (copy farm.example.ini to start). No passwords are stored
 anywhere: `farm.py keys` sets up SSH keys once, and after that every command logs in with your key.
 
@@ -35,7 +44,7 @@ Add --only name1,name2 to any command to target just some machines, or
 --group name for every machine with that group in farm.ini (group = bedroom).
 Uses the ssh and scp programs built into Windows 10/11 and Linux. Standard library only.
 
-farm.ini machine options: host, user, os (linux / windows), role (main / exploiter / referee),
+farm.ini machine options: host, user, os (linux / windows), role (main / exploiter / referee / island),
 device (cpu / cuda), gpus (Linux: 0,1 = one trainer per card), threads, group, train_args (extra
 train.py options), plus any the project maps to train.py flags (host_flags, e.g. arch = cnn).
 [league]: server, dir, token, local_trainer, local_device, local_args, the project's
@@ -49,6 +58,7 @@ import glob
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -61,7 +71,8 @@ from concurrent.futures import ThreadPoolExecutor
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))   # this farm_league package (bundled on deploy)
 SKIP = {".venv", "venv", "results", "logs", "runs", "replays", "_dev", "__pycache__", ".git", "farm.ini",
         "league_cache", "STOP", "tb", "_bundle.tar.gz"}
-ROLES = ("main", "exploiter", "referee")
+ROLES = ("main", "exploiter", "referee", "island")
+KINDS = ("league", "islands")
 SSH_OPTS = ["-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
             "-o", "StrictHostKeyChecking=accept-new"]
 
@@ -81,10 +92,21 @@ class Project:
     collect_files    files collect-logs fetches from each runs/<run>/ folder
     commands         extra farm.py commands: {"bench": fn(hosts, args)}
     skip             more file or folder names to leave out of the deploy bundle
+    kind             "league" (trainers, referees, Elo: server.py) or "islands" (an evolution run where
+                     every machine is an island: islands.py)
+    server_script    the game's server script (default league_server.py, or island_server.py)
+    worker_script    what each machine runs (default train.py, or evolve.py for islands)
     """
 
     def __init__(self, here, title, new_league_keys=(), founder=False, founder_hint="", host_flags=None,
-                 local_flags=None, collect_files=("log.csv",), commands=None, skip=()):
+                 local_flags=None, collect_files=("log.csv",), commands=None, skip=(), kind="league",
+                 server_script=None, worker_script=None):
+        if kind not in KINDS:
+            raise ValueError("kind must be one of %s" % ", ".join(KINDS))
+        self.kind = kind
+        self.islands = kind == "islands"
+        self.server_script = server_script or ("island_server.py" if self.islands else "league_server.py")
+        self.worker_script = worker_script or ("evolve.py" if self.islands else "train.py")
         here = os.path.abspath(here)
         self.here = here if os.path.isdir(here) else os.path.dirname(here)
         self.name = os.path.basename(self.here)
@@ -133,7 +155,7 @@ class Host:
         if self.gpus and self.os == "windows":
             sys.exit("farm.ini: [%s] gpus = ... is only supported on Linux machines" % name)
         if self.role and self.role not in ROLES + ("none",):
-            sys.exit("farm.ini: [%s] role must be main, exploiter, referee or none" % name)
+            sys.exit("farm.ini: [%s] role must be main, exploiter, referee, island or none" % name)
         if not self.addr or not self.user:
             sys.exit("farm.ini: [%s] needs both host and user" % name)
         if self.os not in ("linux", "windows"):
@@ -403,7 +425,7 @@ def cpu_name(r):
 
 
 def cmd_trainbench(hosts, args):
-    """Run `train.py --bench` everywhere (uses the .venv made by setup)."""
+    """Run `<worker_script> --bench` everywhere (uses the .venv made by setup)."""
     extra = " ".join(args.extra) or "--bench 120"
     if "--bench" not in extra:
         extra += " --bench 120"
@@ -422,9 +444,9 @@ def cmd_trainbench(hosts, args):
             g = h.gpus[0]
             env = ("env $([ -e /dev/kfd ] && echo ROCR_VISIBLE_DEVICES=%s || echo CUDA_VISIBLE_DEVICES=%s) "
                    % (g, g))
-        linux = "cd ~/%s && %s.venv/bin/python train.py %s" % (P.name, env, opts)
-        win = ('Set-Location "$HOME\\%s"; .venv\\Scripts\\python.exe train.py %s; '
-               'exit $LASTEXITCODE' % (P.name, opts))
+        linux = "cd ~/%s && %s.venv/bin/python %s %s" % (P.name, env, P.worker_script, opts)
+        win = ('Set-Location "$HOME\\%s"; .venv\\Scripts\\python.exe %s %s; '
+               'exit $LASTEXITCODE' % (P.name, P.worker_script, opts))
         with open(os.path.join(P.here, "logs", h.name + "_train.log"), "w", encoding="utf-8") as log:
             rc, out = ssh(h, linux, win, log=log,
                           filt=lambda l: l.startswith(("Training speed", "Traceback", "Error")))
@@ -462,8 +484,19 @@ def cmd_trainbench(hosts, args):
 
 
 # ---------------------------------------------------------------- league ---
-WORKER_PATTERN_LINUX = "[t]rain.py --name|[l]eague_referee.py"
-WORKER_PATTERN_WIN = r"train\.py --name|league_referee\.py"
+def worker_pattern_linux():
+    """pgrep -f pattern for this project's workers ("[t]rain.py --name|[l]eague_referee.py"): the
+    bracket keeps the search from finding its own shell."""
+    w = P.worker_script
+    return "[%s]%s --name|[l]eague_referee.py" % (w[0], w[1:])
+
+
+def worker_pattern_win():
+    return r"%s --name|league_referee\.py" % re.escape(P.worker_script)
+
+
+def server_pattern():
+    return re.escape(P.server_script)
 
 
 def league_settings(require_token=True):
@@ -472,7 +505,7 @@ def league_settings(require_token=True):
     if not cp.has_section("league") or not cp["league"].get("server"):
         sys.exit("Add the league server to farm.ini, for example:\n\n"
                  "[league]\nserver = http://192.168.86.10:8765\n\n"
-                 "(the desktop's IP; run league_server.py there first)")
+                 "(the desktop's IP; run %s there first)" % P.server_script)
     server = cp["league"]["server"].strip().rstrip("/")
     if "DESKTOP-IP" in server:
         sys.exit("Put your desktop's IP address in farm.ini under [league] (server = ...).")
@@ -497,7 +530,7 @@ def read_token(folder, wait=0):
     t0 = time.time()
     while not os.path.exists(tp):
         if time.time() - t0 > wait:
-            sys.exit("No %s yet: start league_server.py on this computer first." % tp)
+            sys.exit("No %s yet: start %s on this computer first." % (tp, P.server_script))
         time.sleep(1)
     with open(tp) as f:
         return f.read().strip()
@@ -520,7 +553,24 @@ def new_league_settings():
     for key in P.new_league_keys:
         if sec.get(key, "").strip():
             out += ["--" + key.replace("_", "-"), sec[key].strip()]
+    if P.islands:
+        out += ["--islands", ",".join(island_order(cp))]
     return out
+
+
+def island_order(cp=None):
+    """The islands of a new island run, in gradient order: [league] islands = a,b,c, or else this PC's
+    local_trainer followed by farm.ini's machines with role = island, in file order."""
+    if cp is None:
+        cp = configparser.ConfigParser()
+        cp.read(P.config)
+    sec = cp["league"] if cp.has_section("league") else {}
+    listed = [n.strip() for n in sec.get("islands", "").split(",") if n.strip()]
+    if listed:
+        return listed
+    out = [sec["local_trainer"].strip()] if sec.get("local_trainer", "").strip() else []
+    return out + [n for n in cp.sections() if n.lower() != "league"
+                  and cp[n].get("role", "").strip().lower() == "island"]
 
 
 def local_trainer_settings():
@@ -595,14 +645,14 @@ def ensure_server(server):
     if server_up(server):
         print("League server: already running at %s" % server)
         return
-    if local_find(r"league_server\.py"):
+    if local_find(server_pattern()):
         print("League server: running here but not answering at %s yet..." % server)
     else:
         rel = os.path.relpath(league_dir(), P.here)
         extra = [] if is_league_dir(league_dir()) else new_league_settings()
         if "--init" in extra:
             print("League server: a new league, with %s as its founder" % os.path.basename(extra[extra.index("--init") + 1]))
-        local_launch(["league_server.py", "--dir", rel] + extra, "%s league server" % P.title)
+        local_launch([P.server_script, "--dir", rel] + extra, "%s %s server" % (P.title, "island" if P.islands else "league"))
         print("League server: starting (in its own window)...", flush=True)
     for _ in range(120):  # a new league converts its founder first (loading torch takes a moment)
         if server_up(server):
@@ -614,7 +664,7 @@ def ensure_server(server):
 
 
 def local_trainer_pattern(name):
-    return r"train\.py --name %s " % name
+    return r"%s --name %s " % (re.escape(P.worker_script), re.escape(name))
 
 
 def start_local_trainer(server, token, fresh):
@@ -624,13 +674,17 @@ def start_local_trainer(server, token, fresh):
     if local_find(local_trainer_pattern(lt["name"])):
         print("This PC's trainer (%s): already running" % lt["name"])
         return
-    args = ["train.py", "--name", lt["name"], "--league", server, "--token", token,
-            "--role", "main", "--device", lt["device"]] + lt["args"]
+    if P.islands:
+        args = [P.worker_script, "--name", lt["name"], "--server", server, "--token", token] + lt["args"]
+    else:
+        args = [P.worker_script, "--name", lt["name"], "--league", server, "--token", token,
+                "--role", "main", "--device", lt["device"]] + lt["args"]
     if fresh:
         args.append("--fresh")
     local_launch(args, "%s trainer %s" % (P.title, lt["name"]))
-    print("This PC's trainer (%s): started on %s (in its own window)%s" %
-          (lt["name"], lt["device"], ", with " + " ".join(lt["args"]) if lt["args"] else ""))
+    print("This PC's %s (%s): started%s (in its own window)%s" %
+          ("island" if P.islands else "trainer", lt["name"], "" if P.islands else " on " + lt["device"],
+           ", with " + " ".join(lt["args"]) if lt["args"] else ""))
 
 
 def worker_args(h, server, token, name=None, fresh=False):
@@ -641,8 +695,12 @@ def worker_args(h, server, token, name=None, fresh=False):
         extra += " --fresh"  # the old run is moved aside to runs/<name>_old_<date>
     if h.threads:
         extra += " --threads %s" % h.threads
-    return ("train.py --name %s --league %s --token %s --role %s --device %s%s"
-            % (name or h.name, server, token, h.role, h.device, extra))
+    if h.role == "island":
+        return ("%s --name %s --server %s --token %s%s%s"
+                % (P.worker_script, name or h.name, server, token,
+                   "" if h.device == "cpu" else " --device %s" % h.device, extra))
+    return ("%s --name %s --league %s --token %s --role %s --device %s%s"
+            % (P.worker_script, name or h.name, server, token, h.role, h.device, extra))
 
 
 def linux_workers(h, server, token, fresh=False):
@@ -667,13 +725,14 @@ def linux_workers(h, server, token, fresh=False):
 def league_start(hosts, server, token, fresh=False):
     def one(h):
         args = worker_args(h, server, token, fresh=fresh)
-        # This shell's own command line contains "train.py --name", so leave
+        # This shell's own command line contains "train.py --name" (the worker script), so leave
         # its PID ($$) out of the search, or it would find itself. Each worker
         # is checked by its own name, so a machine can run one per GPU.
         parts = ["cd ~/%s && rm -f STOP" % P.name]
         for name, env, logf, wargs in linux_workers(h, server, token, fresh):
+            w = P.worker_script
             pat = ("[l]eague_referee.py" if h.role == "referee"
-                   else "[t]rain.py --name %s " % name)
+                   else "[%s]%s --name %s " % (w[0], w[1:], name))
             parts.append(
                 "if pgrep -f '{pat}' | grep -vqx \"$$\"; then echo ALREADY; "
                 "else echo \"===== started $(date) =====\" >> {log}; "
@@ -693,7 +752,7 @@ $cmd = 'cmd /c .venv\Scripts\python.exe -u %s >> league.log 2>&1'
 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine = $cmd; CurrentDirectory = $dir}
 if ($r.ReturnValue -ne 0) { Write-Output "FAILED $($r.ReturnValue)"; exit 1 }
 Write-Output STARTED
-""" % (P.name, WORKER_PATTERN_WIN, args)
+""" % (P.name, worker_pattern_win(), args)
         rc, out = ssh(h, linux, win)
         words = [w.strip() for w in out.strip().splitlines() if w.strip()]
         if words and all(w in ("STARTED", "ALREADY") for w in words):
@@ -711,11 +770,11 @@ def league_stop(hosts, force):
     linux = "touch ~/%s/STOP && echo STOP-SENT" % P.name
     win = r'New-Item -Force -ItemType File "$HOME\%s\STOP" | Out-Null; Write-Output STOP-SENT' % P.name
     if force:
-        linux = "pkill -f '%s'; %s" % (WORKER_PATTERN_LINUX, linux)
+        linux = "pkill -f '%s'; %s" % (worker_pattern_linux(), linux)
         win = (r"""Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
     Where-Object { $_.CommandLine -match '%s' } |
     ForEach-Object { Invoke-CimMethod -InputObject $_ -MethodName Terminate | Out-Null }
-""" % WORKER_PATTERN_WIN) + win
+""" % worker_pattern_win()) + win
 
     def one(h):
         rc, out = ssh(h, linux, win)
@@ -725,11 +784,35 @@ def league_stop(hosts, force):
     parallel(hosts, one)
 
 
+def islands_status(st, server):
+    cols = st.get("columns", [])
+    print("%s islands at %s: %d of them, %d emigrant packets sent\n" %
+          (st.get("title", ""), server, len(st["islands"]), st.get("packets_sent", 0)))
+    heads = ["#", "island", "gen"] + [c["heading"] for c in cols] + ["sent", "taken", "ckpt", "seen"]
+    rows = []
+    for r in st["islands"]:
+        p = r.get("progress") or {}
+        gen = p.get("gen", r["generation"]) if r.get("fresh") else r["generation"]
+        rows.append([str(r["position"]), r["island"][:22], "-" if gen is None else "%d" % gen]
+                    + list(r.get("cells", ["-"] * len(cols)))
+                    + [str(r["sent"]), str(r["taken"]), "-" if r["checkpoint"] is None else str(r["checkpoint"]),
+                       "never" if r["seen_ago"] is None else "%ss" % r["seen_ago"]])
+    print_table(heads, rows, left=2)
+    if st.get("island_note"):
+        print("(%s)" % st["island_note"])
+
+
 def league_status(hosts, server):
     import urllib.request
     try:
         with urllib.request.urlopen(server + "/status", timeout=10) as r:
             st = json.loads(r.read())
+    except Exception as e:
+        st = None
+        print("Can't reach the %s server at %s (%s)" % ("island" if P.islands else "league", server, e))
+    if st is not None and st.get("kind") == "islands":
+        islands_status(st, server)
+    elif st is not None:
         print("League at %s: %d snapshots, %d matches refereed\n" %
               (server, st["snapshots"], st["matches"]))
         cols = st.get("columns", [])
@@ -744,8 +827,6 @@ def league_status(hosts, server):
         print_table(heads, rows, left=2)
         if st.get("trainer_note"):
             print("(%s)" % st["trainer_note"])
-    except Exception as e:
-        print("Can't reach the league server at %s (%s)" % (server, e))
     print()
     rows = host_states(hosts)
     print("%-22s %-10s %-9s %s" % ("machine", "role", "state", "last log line"))
@@ -766,7 +847,7 @@ def host_states(hosts):
     linux = ("cd ~/{p} 2>/dev/null; if pgrep -f '{pat}' >/dev/null; then echo STATE=running; "
              "else echo STATE=stopped; fi; "
              "echo LAST=$(ls -t league*.log 2>/dev/null | head -n 1 | xargs -r tail -n 1)"
-             ).format(p=P.name, pat=WORKER_PATTERN_LINUX)
+             ).format(p=P.name, pat=worker_pattern_linux())
     win = r"""
 $dir = "$HOME\%s"
 $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
@@ -774,7 +855,7 @@ $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 Write-Output ("STATE=" + $(if ($running) { "running" } else { "stopped" }))
 $last = Get-Content "$dir\league.log" -Tail 1 -ErrorAction SilentlyContinue
 Write-Output "LAST=$last"
-""" % (P.name, WORKER_PATTERN_WIN)
+""" % (P.name, worker_pattern_win())
     rows = {}
 
     def one(h):
@@ -847,7 +928,7 @@ def cmd_league(hosts, args):
                 break
             print("  still finishing: %s" % ", ".join(busy), flush=True)
             time.sleep(15)
-        if everyone and local_kill(r"league_server\.py"):
+        if everyone and local_kill(server_pattern()):
             print("League server: stopped (restarting on the new code)")
             time.sleep(2)
         if workers:
@@ -858,8 +939,8 @@ def cmd_league(hosts, args):
 
     if sub in ("start", "new"):
         if not workers and not lt:
-            sys.exit("No machine has a role yet. Add role = main / exploiter / referee "
-                     "to machines in farm.ini.")
+            sys.exit("No machine has a role yet. Add role = %s to machines in farm.ini."
+                     % ("island" if P.islands else "main / exploiter / referee"))
         fresh = sub == "new" or "--fresh" in args.extra
         if fresh and sub == "start":
             if everyone:
@@ -888,7 +969,7 @@ def cmd_league(hosts, args):
             if everyone:
                 if lt:
                     local_kill(local_trainer_pattern(lt["name"]))
-                if local_kill(r"league_server\.py"):
+                if local_kill(server_pattern()):
                     time.sleep(2)
                 folder = league_dir()
                 if os.path.isdir(folder):

@@ -116,3 +116,76 @@ class LeagueClient:
         body = json.dumps({"match_id": match_id, "win_a": win_a, "win_b": win_b,
                            "draw": draw, "referee": referee, "by_size": by_size or {}}).encode()
         return json.loads(self._request("/result", body))["status"]
+
+
+class IslandClient(LeagueClient):
+    """Talks to the island server (islands.py). One per island process:
+
+        c = IslandClient(url, token, cache_dir, GAME_VERSION)
+        a = c.island("mini01", {"gen": 12, "pop": 400})   # place, climate, neighbors (every generation)
+        c.emigrate("mini01", 12, data)                    # bytes of this island's emigrants
+        for p in c.immigrants("mini01", since):           # neighbors' packets, oldest first
+            since = p["id"]; mix_in(p["data"])
+        c.save_checkpoint("mini01", 12, data); c.load_checkpoint("mini01")
+    """
+
+    def __init__(self, url, token, cache_dir, game_version, timeout=20):
+        super().__init__(url, token, cache_dir, game_version, fixed=(), ext=".bin", timeout=timeout)
+
+    def island(self, name, progress=None, wait=True):
+        """Check in (with the latest numbers for the page) and get this island's assignment:
+        {"island", "position", "count", "run_id", "climate", "neighbors", "fields"}. With wait=True
+        keeps retrying while the server can't be reached (not on a bad token, version or name)."""
+        extra = {"p_" + k: v for k, v in (progress or {}).items()}
+        while True:
+            try:
+                return self.get_json("/island", island=name, **extra)
+            except LeagueError as e:
+                if not wait or any(c in str(e) for c in ("400", "403", "409")):
+                    raise
+                print("Waiting for the island server: %s" % e, flush=True)
+                time.sleep(15)
+
+    def _post(self, path, name, generation, data):
+        q = urllib.parse.urlencode({"island": name, "generation": int(generation)})
+        return json.loads(self._request("%s?%s" % (path, q), data, "application/octet-stream",
+                                        {"X-Sha256": hashlib.sha256(data).hexdigest()}))
+
+    def _get_bytes(self, path):
+        data, headers = self._request(path, want_headers=True)
+        want = headers.get("X-Sha256")
+        if want and hashlib.sha256(data).hexdigest() != want:
+            raise LeagueError("%s arrived damaged (checksum doesn't match)" % path)
+        return data, headers
+
+    def emigrate(self, name, generation, data):
+        """Send this island's emigrants (bytes). Returns the packet id."""
+        return self._post("/emigrants", name, generation, data)["id"]
+
+    def immigrants(self, name, since=0):
+        """Packets the neighbors sent with an id above `since`, oldest first, each a dict with
+        "id", "island" (who sent it), "generation" and "data" (bytes). A packet deleted between
+        listing and download (replaced by newer ones) is skipped."""
+        out = []
+        for meta in self.get_json("/immigrants", island=name, since=int(since)):
+            try:
+                data, _ = self._get_bytes("/packet/%d" % meta["id"])
+            except LeagueError as e:
+                if "404" in str(e):
+                    continue
+                raise
+            out.append(dict(meta, data=data))
+        return out
+
+    def save_checkpoint(self, name, generation, data):
+        return self._post("/checkpoint", name, generation, data)["generation"]
+
+    def load_checkpoint(self, name):
+        """(generation, bytes) of the island's newest checkpoint on the server, or None."""
+        try:
+            data, headers = self._get_bytes("/checkpoint/" + urllib.parse.quote(name))
+        except LeagueError as e:
+            if "404" in str(e):
+                return None
+            raise
+        return int(headers.get("X-Generation", 0)), data

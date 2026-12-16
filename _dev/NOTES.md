@@ -43,3 +43,29 @@ For soccer's game version 4. `LeagueGame.pfsp` (default False, so CTF is unchang
 "anyone, any age" opponent draw (40% of draws) is weighted by (the snapshot's chance of beating the
 trainer)^2 + 0.02, from Elo: the trainer's newest rated snapshot (1000 if none) against each
 snapshot's rating. `League.pfsp_weights(agent, pool)`. Test: test_pfsp_weights. 20 tests pass.
+
+## Dec 15, 2026: islands (1.2.0, Claude)
+
+For python_forest_league (evolved plants competing for light; each mini PC is an island with its own
+climate along a gradient, seeds migrate only to neighbors). Keith asked for an islands option here.
+
+- **New `farm_league/islands.py`**: `IslandGame` (title, version, topology line/ring/all, `climate(position,
+  count, config)`, `neighbors`, `migration`, `columns`, `subtitle`, `pills`, `climate_text`) and the island
+  server. State: the fixed island order (or "open": islands added as they check in), per-island progress,
+  emigrant packets (12 kept per island, older files deleted), checkpoints (3 per island). HTTP: GET /, /status,
+  /config, /island (check-in with p_ numbers, returns the assignment), /immigrants?since=, /packet/<id>,
+  /checkpoint/<name>; POST /emigrants, /checkpoint. Same token, X-Game-Version and X-Sha256 rules as the league.
+  Reuses server.py's Column/fmt/pct, QuietServer, keep_awake, ago.
+- **client.py**: `IslandClient(LeagueClient)`: island(), emigrate(), immigrants() (skips a packet pruned
+  between listing and download), save_checkpoint(), load_checkpoint().
+- **farm.py**: `Project(kind="islands")` (also `server_script`, `worker_script`, defaulting to
+  island_server.py / evolve.py; league projects keep league_server.py / train.py). New role `island`.
+  `worker_args` for islands: `evolve.py --name N --server S --token T` (+ --device when not cpu, train_args,
+  --fresh, --threads). `league new` passes `--islands` from `island_order()`: [league] islands, or else
+  local_trainer then farm.ini's island machines in order. Worker/server process patterns now come from the
+  project (`worker_pattern_linux/win`, `server_pattern`), so the league games are unchanged.
+  `league status` prints an islands table when the server says kind = islands.
+- **Tests**: tests/test_islands.py (7, over HTTP with a toy game), test_farm.py's test_islands_project.
+  All suites pass here (Python 3.10, Linux).
+- **Not checked**: a real island run on the farm (no forest game yet), Windows-side process patterns for
+  evolve.py (same code path as train.py's).
